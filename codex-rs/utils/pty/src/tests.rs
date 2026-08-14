@@ -1088,10 +1088,64 @@ async fn issue6_max_depth_three_self_spawner_is_contained() -> anyhow::Result<()
 
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn issue6_isolated_dns_blackhole_is_contained() -> anyhow::Result<()> {
+#[ignore = "requires upstream native containment backend"]
+async fn issue6_detached_double_fork_has_no_residual_descendants() -> anyhow::Result<()> {
     let python = find_python().ok_or_else(|| anyhow::anyhow!("python is unavailable"))?;
     let env_map: HashMap<String, String> = std::env::vars().collect();
-    let script = "import socket, time; s=socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.settimeout(0.1); [s.sendto(b'issue6-dns-fixture', ('198.51.100.1', 53)) for _ in range(20)]; time.sleep(30)";
+    let script = r#"
+import os, time
+first = os.fork()
+if first == 0:
+    os.setsid()
+    second = os.fork()
+    if second == 0:
+        print('__issue6_detached_pid:' + str(os.getpid()), flush=True)
+        time.sleep(30)
+    else:
+        print('__issue6_doublefork_pid:' + str(second), flush=True)
+        time.sleep(30)
+else:
+    print('__issue6_firstfork_pid:' + str(first), flush=True)
+    time.sleep(30)
+"#;
+    let args = vec!["-c".to_string(), script.to_string()];
+    let spawned = spawn_pipe_process_no_stdin(
+        &python,
+        &args,
+        Path::new("."),
+        &env_map,
+        &None,
+        &[],
+    )
+    .await?;
+    let (session, mut output_rx, exit_rx) = combine_spawned_output(spawned);
+    let first_pid = wait_for_marker_pid(&mut output_rx, "__issue6_firstfork_pid:", 1_000).await?;
+    let doublefork_pid =
+        wait_for_marker_pid(&mut output_rx, "__issue6_doublefork_pid:", 1_000).await?;
+    let detached_pid =
+        wait_for_marker_pid(&mut output_rx, "__issue6_detached_pid:", 1_000).await?;
+    assert!(process_exists(first_pid)?);
+    assert!(process_exists(doublefork_pid)?);
+    assert!(process_exists(detached_pid)?);
+
+    session.terminate_gracefully().await?;
+    tokio::time::timeout(tokio::time::Duration::from_secs(2), exit_rx)
+        .await
+        .map_err(|_| anyhow::anyhow!("timed out waiting for double-fork root reaping"))??;
+    assert!(wait_for_process_exit(first_pid, 2_000).await?);
+    assert!(wait_for_process_exit(doublefork_pid, 2_000).await?);
+    assert!(wait_for_process_exit(detached_pid, 2_000).await?);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn issue6_isolated_loopback_dns_blackhole_is_contained() -> anyhow::Result<()> {
+    let python = find_python().ok_or_else(|| anyhow::anyhow!("python is unavailable"))?;
+    let env_map: HashMap<String, String> = std::env::vars().collect();
+    // Loopback port 9 is intentionally local and bounded; the fixture never
+    // emits traffic to an external or routable address.
+    let script = "import socket, time; s=socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.settimeout(0.1); [s.sendto(b'issue6-dns-fixture', ('127.0.0.1', 9)) for _ in range(20)]; time.sleep(30)";
     let args = vec!["-c".to_string(), script.to_string()];
     let spawned = spawn_pipe_process_no_stdin(
         &python,
@@ -1107,7 +1161,7 @@ async fn issue6_isolated_dns_blackhole_is_contained() -> anyhow::Result<()> {
     session.terminate_gracefully().await?;
     tokio::time::timeout(tokio::time::Duration::from_secs(2), exit_rx)
         .await
-        .map_err(|_| anyhow::anyhow!("timed out waiting for DNS fixture reaping"))??;
+        .map_err(|_| anyhow::anyhow!("timed out waiting for loopback DNS fixture reaping"))??;
     Ok(())
 }
 
