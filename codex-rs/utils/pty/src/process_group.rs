@@ -285,6 +285,31 @@ pub fn kill_process_group(_process_group_id: u32) -> io::Result<()> {
 }
 
 #[cfg(unix)]
+/// Return whether a process group still contains at least one process.
+pub fn process_group_exists(process_group_id: u32) -> io::Result<bool> {
+    let process_group_id = libc::pid_t::try_from(process_group_id)
+        .ok()
+        .filter(|process_group_id| *process_group_id > 0)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid process group ID"))?;
+    let result = unsafe { libc::killpg(process_group_id, 0) };
+    if result == 0 {
+        return Ok(true);
+    }
+    let error = io::Error::last_os_error();
+    if error.raw_os_error() == Some(libc::ESRCH) {
+        Ok(false)
+    } else {
+        Err(error)
+    }
+}
+
+#[cfg(not(unix))]
+/// Process groups are not observable through this API on non-Unix platforms.
+pub fn process_group_exists(_process_group_id: u32) -> io::Result<bool> {
+    Ok(false)
+}
+
+#[cfg(unix)]
 /// Kill the process group for a tokio child (best-effort).
 pub fn kill_child_process_group(child: &mut Child) -> io::Result<()> {
     if let Some(pid) = child.id() {

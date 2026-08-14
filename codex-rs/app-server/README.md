@@ -1325,15 +1325,15 @@ Notes:
 - `env` merges into the environment produced by the server's shell environment policy. Matching names are overridden; unspecified variables are left intact.
 - When omitted, `timeoutMs` falls back to the server default.
 - When omitted, `outputBytesCap` falls back to the server default of 1 MiB per stream.
-- `disableOutputCap: true` disables stdout/stderr capture truncation for that `command/exec` request. It cannot be combined with `outputBytesCap`.
-- `disableTimeout: true` disables the timeout entirely for that `command/exec` request. It cannot be combined with `timeoutMs`.
+- `disableOutputCap: true` is retained for wire compatibility but is fail-closed to the default 1 MiB-per-stream cap. It cannot be combined with `outputBytesCap`.
+- `disableTimeout: true` is retained for wire compatibility but is fail-closed to the finite server default. It cannot be combined with `timeoutMs`.
 - `processId` is optional for buffered execution. When omitted, Codex generates an internal id for lifecycle tracking, but `tty`, `streamStdin`, and `streamStdoutStderr` must stay disabled and follow-up `command/exec/write` / `command/exec/terminate` calls are not available for that command.
 - `size` is only valid when `tty: true`. It sets the initial PTY size in character cells.
 - Buffered Windows sandbox execution accepts `processId` for correlation, but `command/exec/write` and `command/exec/terminate` are still unsupported for those requests.
 - Buffered Windows sandbox execution also requires the default output cap; custom `outputBytesCap` and `disableOutputCap` are unsupported there.
 - `tty`, `streamStdin`, and `streamStdoutStderr` are optional booleans. Legacy requests that omit them continue to use buffered execution.
 - `tty: true` implies PTY mode plus `streamStdin: true` and `streamStdoutStderr: true`.
-- `tty` and `streamStdin` do not disable the timeout on their own; omit `timeoutMs` to use the server default timeout, or set `disableTimeout: true` to keep the process alive until exit or explicit termination.
+- `tty` and `streamStdin` do not disable the timeout on their own; omit `timeoutMs` to use the finite server default. Explicit timeouts are clamped to the server's 30-minute maximum.
 - `outputBytesCap` applies independently to `stdout` and `stderr`, and streamed bytes are not duplicated into the final response.
 - The `command/exec` response is deferred until the process exits and is sent only after all `command/exec/outputDelta` notifications for that connection have been emitted.
 - `command/exec/outputDelta` notifications are connection-scoped. If the originating connection closes, the server terminates the process.
@@ -1460,7 +1460,7 @@ For interactive or streaming processes, set `tty: true` or `streamStdoutStderr: 
 - Duplicate active `processHandle` values are rejected on the same connection; the same handle can be reused after the prior process exits.
 - `tty: true` implies PTY mode plus `streamStdin: true` and `streamStdoutStderr: true`.
 - `process/writeStdin` accepts either `deltaBase64`, `closeStdin`, or both.
-- When omitted, `timeoutMs` and `outputBytesCap` fall back to server defaults. Set either field to `null` to disable that limit for terminal-style sessions.
+- When omitted, `timeoutMs` and `outputBytesCap` fall back to server defaults. Explicit `null` values are retained for wire compatibility but fail closed to those finite, bounded defaults. Explicit timeouts are clamped to the server's 30-minute maximum.
 - `outputBytesCap` applies independently to `stdout` and `stderr`; `process/exited.stdoutCapReached` and `stderrCapReached` report whether each stream reached the cap. Streamed bytes are not duplicated into `process/exited`.
 - `process/outputDelta` and `process/exited` notifications are connection-scoped. If the originating connection closes, the server terminates the process.
 

@@ -85,6 +85,36 @@ impl ChildTerminator for PipeChildTerminator {
             Ok(())
         }
     }
+
+    fn terminate(&mut self) -> io::Result<()> {
+        #[cfg(unix)]
+        {
+            return crate::process_group::terminate_process_group(self.process_group_id)
+                .map(|_| ());
+        }
+
+        #[cfg(windows)]
+        {
+            return self.kill();
+        }
+
+        #[cfg(not(any(unix, windows)))]
+        {
+            Ok(())
+        }
+    }
+
+    fn group_exists(&self) -> io::Result<bool> {
+        #[cfg(unix)]
+        {
+            return crate::process_group::process_group_exists(self.process_group_id);
+        }
+
+        #[cfg(not(unix))]
+        {
+            Ok(false)
+        }
+    }
 }
 
 #[cfg(windows)]

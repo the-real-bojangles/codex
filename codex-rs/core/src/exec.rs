@@ -54,8 +54,11 @@ use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_path_uri::PathUri;
 use codex_utils_pty::DEFAULT_OUTPUT_BYTES_CAP;
 use codex_utils_pty::process_group::kill_child_process_group;
+use codex_utils_pty::process_group::process_group_exists;
 
-pub const DEFAULT_EXEC_COMMAND_TIMEOUT_MS: u64 = 10_000;
+/// Native commands must always have a finite deadline.
+pub const DEFAULT_EXEC_COMMAND_TIMEOUT_MS: u64 = 120_000;
+pub const MAX_EXEC_COMMAND_TIMEOUT_MS: u64 = 30 * 60 * 1_000;
 
 // Hardcode these since it does not seem worth including the libc crate just
 // for these.
@@ -63,7 +66,7 @@ const SIGKILL_CODE: i32 = 9;
 const TIMEOUT_CODE: i32 = 64;
 const EXIT_CODE_SIGNAL_BASE: i32 = 128; // conventional shell: 128 + signal
 const EXEC_TIMEOUT_EXIT_CODE: i32 = 124; // conventional timeout exit code
-const CANCELLATION_TERMINATION_GRACE_PERIOD: Duration = Duration::from_millis(50);
+pub const TERMINATION_GRACE_PERIOD: Duration = Duration::from_secs(5);
 
 // I/O buffer sizing
 const READ_CHUNK_SIZE: usize = 8192; // bytes per read
@@ -161,13 +164,14 @@ pub enum ExecExpirationOutcome {
 impl From<Option<u64>> for ExecExpiration {
     fn from(timeout_ms: Option<u64>) -> Self {
         timeout_ms.map_or(ExecExpiration::DefaultTimeout, |timeout_ms| {
-            ExecExpiration::Timeout(Duration::from_millis(timeout_ms))
+            ExecExpiration::from(timeout_ms)
         })
     }
 }
 
 impl From<u64> for ExecExpiration {
     fn from(timeout_ms: u64) -> Self {
+        let timeout_ms = timeout_ms.clamp(1, MAX_EXEC_COMMAND_TIMEOUT_MS);
         ExecExpiration::Timeout(Duration::from_millis(timeout_ms))
     }
 }
@@ -1016,43 +1020,14 @@ async fn consume_output(
         outcome = &mut expiration_wait => {
             match outcome {
                 Some(ExecExpirationOutcome::TimedOut) => {
-                    kill_child_process_group(&mut child)?;
-                    child.start_kill()?;
+                    terminate_child_process_group(&mut child).await?;
                     (
                         synthetic_exit_status(EXIT_CODE_SIGNAL_BASE + TIMEOUT_CODE),
                         true,
                     )
                 }
                 Some(ExecExpirationOutcome::Cancelled) => {
-                    // Let TERM-aware processes run cleanup briefly, then kill any
-                    // remaining members of the original process group.
-                    let process_group_id = child.id();
-                    let should_escalate = if let Some(process_group_id) = process_group_id {
-                        codex_utils_pty::process_group::terminate_process_group(process_group_id)?
-                    } else {
-                        false
-                    };
-                    match tokio::time::timeout(
-                        CANCELLATION_TERMINATION_GRACE_PERIOD,
-                        child.wait(),
-                    )
-                    .await
-                    {
-                        Ok(status) => {
-                            status?;
-                            if should_escalate
-                                && let Some(process_group_id) = process_group_id
-                            {
-                                codex_utils_pty::process_group::kill_process_group(
-                                    process_group_id,
-                                )?;
-                            }
-                        }
-                        Err(_) => {
-                            kill_child_process_group(&mut child)?;
-                            child.start_kill()?;
-                        }
-                    }
+                    terminate_child_process_group(&mut child).await?;
                     (synthetic_exit_status_for_code(/*code*/ 1), false)
                 }
                 None => unreachable!("expiration wait only resolves while expiration is active"),
@@ -1102,6 +1077,62 @@ async fn consume_output(
         aggregated_output,
         timed_out,
     })
+}
+
+/// Stop a command and every descendant in its process group, then wait until
+/// the group has disappeared before allowing the invocation to finish.
+async fn terminate_child_process_group(child: &mut tokio::process::Child) -> io::Result<()> {
+    let process_group_id = child.id();
+    if let Some(process_group_id) = process_group_id {
+        codex_utils_pty::process_group::terminate_process_group(process_group_id)?;
+    }
+
+    let deadline = tokio::time::Instant::now() + TERMINATION_GRACE_PERIOD;
+    let child_wait = tokio::time::timeout_at(deadline, child.wait()).await;
+    let child_wait_timed_out = child_wait.is_err();
+    if let Ok(status) = child_wait {
+        status?;
+    }
+    tokio::time::sleep_until(deadline).await;
+
+    let group_exists = process_group_id
+        .map(process_group_exists)
+        .transpose()?
+        .unwrap_or(false);
+    if group_exists {
+        if let Some(process_group_id) = process_group_id {
+            codex_utils_pty::process_group::kill_process_group(process_group_id)?;
+        }
+        child.start_kill()?;
+    }
+    // The root may still need reaping when the group disappeared during the
+    // grace window (for example after a shell exits before its descendants).
+    if child_wait_timed_out && child.id().is_some() {
+        child.wait().await?;
+    }
+    if group_exists {
+        wait_for_process_group_empty(process_group_id).await?;
+    }
+    Ok(())
+}
+
+async fn wait_for_process_group_empty(process_group_id: Option<u32>) -> io::Result<()> {
+    let Some(process_group_id) = process_group_id else {
+        return Ok(());
+    };
+    let deadline = tokio::time::Instant::now() + TERMINATION_GRACE_PERIOD;
+    loop {
+        if !process_group_exists(process_group_id)? {
+            return Ok(());
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("process group {process_group_id} did not become empty"),
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }
 
 async fn read_output<R: AsyncRead + Unpin + Send + 'static>(

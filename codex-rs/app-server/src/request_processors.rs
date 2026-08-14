@@ -354,6 +354,7 @@ use codex_core::connectors::AccessibleConnectorsStatus;
 use codex_core::exec::ExecCapturePolicy;
 use codex_core::exec::ExecExpiration;
 use codex_core::exec::ExecParams;
+use codex_core::exec::MAX_EXEC_COMMAND_TIMEOUT_MS;
 use codex_core::exec_env::create_env;
 use codex_core::path_utils;
 #[cfg(test)]

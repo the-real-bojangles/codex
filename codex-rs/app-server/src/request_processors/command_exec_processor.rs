@@ -169,7 +169,7 @@ impl CommandExecRequestProcessor {
         inject_apply_patch_env(&mut env, &self.config.features);
         let timeout_ms = match timeout_ms {
             Some(timeout_ms) => match u64::try_from(timeout_ms) {
-                Ok(timeout_ms) => Some(timeout_ms),
+                Ok(timeout_ms) => Some(timeout_ms.clamp(1, MAX_EXEC_COMMAND_TIMEOUT_MS)),
                 Err(_) => {
                     return Err(invalid_params(format!(
                         "command/exec timeoutMs must be non-negative, got {timeout_ms}"
@@ -179,24 +179,15 @@ impl CommandExecRequestProcessor {
             None => None,
         };
         let windows_sandbox_level = WindowsSandboxLevel::from_config(&self.config);
-        let output_bytes_cap = if disable_output_cap {
-            None
-        } else {
-            Some(output_bytes_cap.unwrap_or(DEFAULT_OUTPUT_BYTES_CAP))
-        };
-        let expiration = if disable_timeout {
-            ExecExpiration::Cancellation(CancellationToken::new())
-        } else {
-            match timeout_ms {
-                Some(timeout_ms) => timeout_ms.into(),
-                None => ExecExpiration::DefaultTimeout,
-            }
-        };
-        let capture_policy = if disable_output_cap {
-            ExecCapturePolicy::FullBuffer
-        } else {
-            ExecCapturePolicy::ShellTool
-        };
+        // Keep the legacy flags in the wire protocol, but never allow them to
+        // disable containment. Every invocation remains finite and bounded.
+        let output_bytes_cap = Some(
+            output_bytes_cap
+                .unwrap_or(DEFAULT_OUTPUT_BYTES_CAP)
+                .min(DEFAULT_OUTPUT_BYTES_CAP),
+        );
+        let expiration = timeout_ms.map_or(ExecExpiration::DefaultTimeout, Into::into);
+        let capture_policy = ExecCapturePolicy::ShellTool;
         let sandbox_cwd = if permission_profile.is_some() {
             cwd.clone()
         } else {

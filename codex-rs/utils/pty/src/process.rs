@@ -6,6 +6,7 @@ use std::process::ExitStatus;
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 use std::sync::atomic::AtomicBool;
+use std::time::Duration;
 
 use anyhow::anyhow;
 use portable_pty::MasterPty;
@@ -51,7 +52,15 @@ pub(crate) fn exit_code_from_status(status: ExitStatus) -> i32 {
 pub(crate) trait ChildTerminator: Send + Sync {
     fn signal(&mut self, signal: ProcessSignal) -> io::Result<()>;
 
+    fn terminate(&mut self) -> io::Result<()> {
+        self.kill()
+    }
+
     fn kill(&mut self) -> io::Result<()>;
+
+    fn group_exists(&self) -> io::Result<bool> {
+        Ok(false)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -224,6 +233,53 @@ impl ProcessHandle {
         {
             let _ = killer.kill();
         }
+    }
+
+    /// Gracefully terminate the process group, escalate after five seconds,
+    /// and wait until both the root and its process group have exited.
+    pub async fn terminate_gracefully(&self) -> io::Result<()> {
+        if let Ok(mut killer_opt) = self.killer.lock()
+            && let Some(killer) = killer_opt.as_mut()
+        {
+            killer.terminate()?;
+        }
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !self.has_exited() || self.group_exists()? {
+            if tokio::time::Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        if !self.has_exited() || self.group_exists()? {
+            if let Ok(mut killer_opt) = self.killer.lock()
+                && let Some(killer) = killer_opt.as_mut()
+            {
+                killer.kill()?;
+            }
+            let kill_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while !self.has_exited() || self.group_exists()? {
+                if tokio::time::Instant::now() >= kill_deadline {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "process group did not become empty after SIGKILL",
+                    ));
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+        Ok(())
+    }
+
+    fn group_exists(&self) -> io::Result<bool> {
+        let killer_opt = self
+            .killer
+            .lock()
+            .map_err(|_| io::Error::other("failed to lock process terminator"))?;
+        killer_opt
+            .as_ref()
+            .map_or(Ok(false), |killer| killer.group_exists())
     }
 
     pub fn signal(&self, signal: ProcessSignal) -> io::Result<()> {

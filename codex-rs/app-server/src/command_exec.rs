@@ -517,8 +517,12 @@ async fn run_command(params: RunCommandParams) {
                                 handle_process_resize(&session, size)
                             }
                             CommandControl::Terminate => {
-                                session.request_terminate();
-                                Ok(())
+                                session
+                                    .terminate_gracefully()
+                                    .await
+                                    .map_err(|err| {
+                                        invalid_request(format!("command termination failed: {err}"))
+                                    })
                             }
                         };
                         if let Some(response_tx) = response_tx {
@@ -527,13 +531,13 @@ async fn run_command(params: RunCommandParams) {
                     },
                     None => {
                         control_open = false;
-                        session.request_terminate();
+                        let _ = session.terminate_gracefully().await;
                     }
                 }
             }
             outcome = &mut expiration, if expiration_outcome.is_none() => {
                 expiration_outcome = Some(outcome);
-                session.request_terminate();
+                let _ = session.terminate_gracefully().await;
             }
             exit = &mut exit_rx => {
                 if matches!(expiration_outcome, Some(ExecExpirationOutcome::TimedOut)) {

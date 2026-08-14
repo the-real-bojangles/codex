@@ -35,7 +35,6 @@ use tokio::sync::Mutex;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 use tokio::sync::watch;
-use tokio_util::sync::CancellationToken;
 
 use crate::error_code::internal_error;
 use crate::error_code::invalid_params;
@@ -111,17 +110,24 @@ impl ProcessExecRequestProcessor {
         env.retain(|name, _| !is_non_inheritable_env_var(name));
         let expiration = match timeout_ms {
             Some(Some(timeout_ms)) => match u64::try_from(timeout_ms) {
-                Ok(timeout_ms) => timeout_ms.into(),
+                Ok(timeout_ms) => timeout_ms.clamp(1, MAX_EXEC_COMMAND_TIMEOUT_MS).into(),
                 Err(_) => {
                     return Err(invalid_params(format!(
                         "{method_name} timeoutMs must be non-negative, got {timeout_ms}"
                     )));
                 }
             },
-            Some(None) => ExecExpiration::Cancellation(CancellationToken::new()),
+            // A null timeout used to mean unbounded execution. Keep the wire
+            // shape but fail closed to the finite default.
+            Some(None) => ExecExpiration::DefaultTimeout,
             None => ExecExpiration::DefaultTimeout,
         };
-        let output_bytes_cap = output_bytes_cap.unwrap_or(Some(DEFAULT_OUTPUT_BYTES_CAP));
+        let output_bytes_cap = Some(
+            output_bytes_cap
+                .unwrap_or(Some(DEFAULT_OUTPUT_BYTES_CAP))
+                .unwrap_or(DEFAULT_OUTPUT_BYTES_CAP)
+                .min(DEFAULT_OUTPUT_BYTES_CAP),
+        );
         let size = size.map(terminal_size_from_protocol).transpose()?;
 
         self.process_exec_manager
@@ -549,8 +555,12 @@ async fn run_process(params: RunProcessParams) {
                                 handle_process_resize(&session, size)
                             }
                             ProcessControl::Kill => {
-                                session.request_terminate();
-                                Ok(())
+                                session
+                                    .terminate_gracefully()
+                                    .await
+                                    .map_err(|err| {
+                                        invalid_request(format!("process termination failed: {err}"))
+                                    })
                             }
                         };
                         if let Some(response_tx) = response_tx
@@ -564,13 +574,13 @@ async fn run_process(params: RunProcessParams) {
                     },
                     None => {
                         control_open = false;
-                        session.request_terminate();
+                        let _ = session.terminate_gracefully().await;
                     }
                 }
             }
             outcome = &mut expiration, if expiration_outcome.is_none() => {
                 expiration_outcome = Some(outcome);
-                session.request_terminate();
+                let _ = session.terminate_gracefully().await;
             }
             exit = &mut exit_rx => {
                 if matches!(expiration_outcome, Some(ExecExpirationOutcome::TimedOut)) {

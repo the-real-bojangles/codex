@@ -1013,6 +1013,104 @@ async fn pty_terminate_kills_background_children_in_same_process_group() -> anyh
     Ok(())
 }
 
+/// Regression fixtures for the native-command containment contract. These
+/// commands are deliberately synthetic and bounded; none are recovered from
+/// the incident trajectory.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 16)]
+async fn issue6_term_ignoring_grandchild_has_no_residual_descendants_100x() -> anyhow::Result<()> {
+    let mut tasks = tokio::task::JoinSet::new();
+    for _ in 0..100 {
+        tasks.spawn(async {
+            let env_map: HashMap<String, String> = std::env::vars().collect();
+            let script = "trap '' TERM; (trap '' TERM; while :; do sleep 1; done) & bg=$!; printf '__issue6_pid:%s\\n' \"$bg\"; wait";
+            let (program, args) = shell_command(script);
+            let spawned = spawn_pipe_process_no_stdin(
+                &program,
+                &args,
+                Path::new("."),
+                &env_map,
+                &None,
+                &[],
+            )
+            .await?;
+            let (session, mut output_rx, exit_rx) = combine_spawned_output(spawned);
+            let bg_pid = wait_for_marker_pid(&mut output_rx, "__issue6_pid:", 1_000).await?;
+            tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
+            session.terminate_gracefully().await?;
+            tokio::time::timeout(tokio::time::Duration::from_secs(2), exit_rx)
+                .await
+                .map_err(|_| anyhow::anyhow!("timed out waiting for root process reaping"))??;
+            assert!(
+                wait_for_process_exit(bg_pid, 2_000).await?,
+                "grandchild {bg_pid} survived containment"
+            );
+            Ok::<(), anyhow::Error>(())
+        });
+    }
+    while let Some(result) = tasks.join_next().await {
+        result??;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn issue6_max_depth_three_self_spawner_is_contained() -> anyhow::Result<()> {
+    let python = find_python().ok_or_else(|| anyhow::anyhow!("python is unavailable"))?;
+    let env_map: HashMap<String, String> = std::env::vars().collect();
+    let script = "import os, subprocess, sys, time; depth=int(sys.argv[1]); code=sys.argv[2]; child=None if depth >= 3 else subprocess.Popen([sys.executable, '-c', code, str(depth + 1), code]); print('__issue6_spawner_pid:' + str(child.pid if child else os.getpid()), flush=True); time.sleep(30)";
+    let args = vec![
+        "-c".to_string(),
+        script.to_string(),
+        "0".to_string(),
+        script.to_string(),
+    ];
+    let spawned = spawn_pipe_process_no_stdin(
+        &python,
+        &args,
+        Path::new("."),
+        &env_map,
+        &None,
+        &[],
+    )
+    .await?;
+    let (session, mut output_rx, exit_rx) = combine_spawned_output(spawned);
+    let _leaf_or_root_pid =
+        wait_for_marker_pid(&mut output_rx, "__issue6_spawner_pid:", 1_000).await?;
+    tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
+    session.terminate_gracefully().await?;
+    tokio::time::timeout(tokio::time::Duration::from_secs(2), exit_rx)
+        .await
+        .map_err(|_| anyhow::anyhow!("timed out waiting for self-spawner reaping"))??;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn issue6_isolated_dns_blackhole_is_contained() -> anyhow::Result<()> {
+    let python = find_python().ok_or_else(|| anyhow::anyhow!("python is unavailable"))?;
+    let env_map: HashMap<String, String> = std::env::vars().collect();
+    let script = "import socket, time; s=socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.settimeout(0.1); [s.sendto(b'issue6-dns-fixture', ('198.51.100.1', 53)) for _ in range(20)]; time.sleep(30)";
+    let args = vec!["-c".to_string(), script.to_string()];
+    let spawned = spawn_pipe_process_no_stdin(
+        &python,
+        &args,
+        Path::new("."),
+        &env_map,
+        &None,
+        &[],
+    )
+    .await?;
+    let (session, _output_rx, exit_rx) = combine_spawned_output(spawned);
+    tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
+    session.terminate_gracefully().await?;
+    tokio::time::timeout(tokio::time::Duration::from_secs(2), exit_rx)
+        .await
+        .map_err(|_| anyhow::anyhow!("timed out waiting for DNS fixture reaping"))??;
+    Ok(())
+}
+
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pty_spawn_can_preserve_inherited_fds() -> anyhow::Result<()> {

@@ -88,6 +88,23 @@ impl ChildTerminator for PtyChildTerminator {
 
         self.killer.kill()
     }
+
+    fn terminate(&mut self) -> std::io::Result<()> {
+        #[cfg(unix)]
+        if let Some(process_group_id) = self.process_group_id {
+            return crate::process_group::terminate_process_group(process_group_id)
+                .map(|_| ());
+        }
+        self.killer.kill()
+    }
+
+    fn group_exists(&self) -> std::io::Result<bool> {
+        #[cfg(unix)]
+        if let Some(process_group_id) = self.process_group_id {
+            return crate::process_group::process_group_exists(process_group_id);
+        }
+        Ok(false)
+    }
 }
 
 #[cfg(unix)]
@@ -107,6 +124,14 @@ impl ChildTerminator for RawPidTerminator {
 
     fn kill(&mut self) -> std::io::Result<()> {
         crate::process_group::kill_process_group(self.process_group_id)
+    }
+
+    fn terminate(&mut self) -> std::io::Result<()> {
+        crate::process_group::terminate_process_group(self.process_group_id).map(|_| ())
+    }
+
+    fn group_exists(&self) -> std::io::Result<bool> {
+        crate::process_group::process_group_exists(self.process_group_id)
     }
 }
 
