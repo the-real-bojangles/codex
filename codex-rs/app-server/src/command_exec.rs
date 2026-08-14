@@ -254,6 +254,10 @@ impl CommandExecManager {
         let (program, args) = command
             .split_first()
             .ok_or_else(|| invalid_request("command must not be empty"))?;
+        codex_utils_pty::containment::require_native_command_containment()
+            .map_err(|err| {
+                internal_error(format!("native command containment unavailable: {err}"))
+            })?;
         {
             let mut sessions = self.sessions.lock().await;
             if sessions.contains_key(&process_key) {

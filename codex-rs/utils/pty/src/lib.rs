@@ -1,3 +1,4 @@
+pub mod containment;
 pub mod pipe;
 mod process;
 pub mod process_group;

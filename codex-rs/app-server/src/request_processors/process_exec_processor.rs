@@ -289,6 +289,10 @@ impl ProcessExecManager {
         let (program, args) = command
             .split_first()
             .ok_or_else(|| invalid_request("command must not be empty"))?;
+        codex_utils_pty::containment::require_native_command_containment()
+            .map_err(|err| {
+                internal_error(format!("native command containment unavailable: {err}"))
+            })?;
         let stream_stdin = tty || stream_stdin;
         let stream_stdout_stderr = tty || stream_stdout_stderr;
         let arg0 = None;

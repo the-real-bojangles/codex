@@ -53,6 +53,7 @@ use codex_sandboxing::windows_sandbox_uses_elevated_backend;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_path_uri::PathUri;
 use codex_utils_pty::DEFAULT_OUTPUT_BYTES_CAP;
+use codex_utils_pty::containment::require_native_command_containment;
 use codex_utils_pty::process_group::kill_child_process_group;
 use codex_utils_pty::process_group::process_group_exists;
 
@@ -947,6 +948,10 @@ async fn exec(
         ))
     })?;
     let arg0_ref = arg0.as_deref();
+    // Do not silently fall back to the legacy process-group-only path. The
+    // upstream/platform cgroup v2 or transient-unit backend must be installed
+    // before native command execution can start.
+    require_native_command_containment().map_err(CodexErr::Io)?;
     let child = spawn_child_async(SpawnChildRequest {
         program: PathBuf::from(program),
         args: args.into(),
